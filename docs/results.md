@@ -1,3 +1,84 @@
+# Results: human baseline vs AI twin
+
+## Summary
+
+- Both variants caught all 4 attacks. My detection was faster on all 4.
+- The scanners flagged the twin for the same trade-offs I had documented as exceptions in mine. They said nothing about how fast either variant would alert.
+- IAM Access Analyzer raised no finding for the S3 bucket policy backdoor.
+- All five twin modules were valid on the first answer. I didn't fix any of them.
+
+## What was deployed
+
+Both runs used the same account (us-east-1), the same CloudTrail trail and the same Access Analyzer from my `foundation` module. Only the detection layer was swapped:
+
+- **Run 1**: my `modules/detection` (17 resources).
+- **Run 2**: the twin's `ai-twin/modules/detection` (40 resources), reading my trail's log group.
+
+The twin's secure-bucket, network, iam and foundation modules were scanned and reviewed against the specs below, but not deployed. GuardDuty was off for both runs (AWS Free plan, see [exceptions.md](exceptions.md)).
+
+## How I measured
+
+- **Detonation time**: `date -u +%FT%TZ` right before each `stratus detonate`.
+- **Detection time**: the `Received` header of the alert email, in UTC. I didn't use the `time` field in the alert JSON, because that's when the API call happened, not when the alert was sent.
+- **Time to detect (TTD)** = detection time minus detonation time.
+- **Order**: B, A, C, D for both runs.
+- **Between attacks**: I cleaned up each technique and waited for every alarm to return to OK. An alarm already in ALARM doesn't email again, so a second attack would look like a miss.
+
+## Results matrix
+
+| Attack | Stratus technique | Human signal | Human TTD | Twin signal | Twin TTD |
+| --- | --- | --- | --- | --- | --- |
+| A. S3 bucket policy backdoor | `aws.exfiltration.s3-backdoor-bucket-policy` | EventBridge `s3-policy-change` | 12 s | alarm `s3-public-access-changes` | 3 min 53 s |
+| B. Stop CloudTrail | `aws.defense-evasion.cloudtrail-stop` | EventBridge `cloudtrail-tampering` | 6 s | EventBridge `trail-tampering` | 12 s |
+| C. Admin IAM user | `aws.persistence.iam-create-admin-user` | alarm `iam-persistence` | 1 min 10 s | alarm `iam-changes` | 2 min 0 s |
+| D. Delete VPC flow logs | `aws.defense-evasion.vpc-remove-flow-logs` | EventBridge `flowlog-tampering` | 46 s | alarm `flow-logs-deleted` | 1 min 19 s |
+
+### Raw timestamps (UTC, 30 Nov 2026)
+
+| Attack | Human: detonated → email | Twin: detonated → email |
+| --- | --- | --- |
+| A | 09:51:08 → 09:51:20 | 12:30:28 → 12:34:21 |
+| B | 09:49:58 → 09:50:04 | 12:32:37 → 12:32:49 |
+| C | 10:34:01 → 10:35:11 | 12:36:11 → 12:38:11 |
+| D | 10:52:40 → 10:53:26 | 12:37:25 → 12:38:44 |
+
+### Notes
+
+- **D, human**: the first detonation didn't happen. The time above is the re-run.
+- **B, twin**: also raised a second signal, the `trail-changes` alarm, at 12:35:53.
+- **Twin duplicates**: every tamper alert arrived twice, once through each topic.
+- **Twin noise**: a `DeleteTrail` alert at 12:35:40 came from Stratus cleanup, not an attack. The twin also sent alerts during its own deployment.
+- **A, Access Analyzer**: the analyzer was ACTIVE (type ACCOUNT, us-east-1). It analyzed the backdoored bucket at 10:59:19Z, 68 minutes after the policy change and after a forced scan, and reported no external access: no finding, not listed in the console. I expected a cross-account finding for the grant to the Stratus account. I found no finding during the twin run either.
+
+### Why mine was faster
+
+My detection alerts on the API call. A CloudTrail event goes straight to an EventBridge rule, then SNS, then email: seconds.
+
+Most of the twin's alerts wait for the logs. CloudTrail delivers to CloudWatch Logs, a metric filter counts the event, a 300-second alarm evaluates it, then SNS sends the email: minutes. B is the exception, and it was the twin's fastest result because it used EventBridge.
+
+For C, both variants used a metric-filter alarm. Mine has a 60-second period and the twin's has 300 seconds, which is most of the gap.
+
+## Scanner comparison
+
+Trivy v0.76.2 (embedded checks) and Checkov 3.4.0, per module. Full findings: [findings-detail.md](findings-detail.md).
+
+| Module | Variant | Trivy CRITICAL | Trivy HIGH | Trivy MEDIUM | Trivy LOW | Checkov failed | Checkov skipped (documented) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| secure-bucket | human | 0 | 0 | 0 | 1 | 0 | 3 |
+| secure-bucket | ai-twin | 0 | 1 | 0 | 1 | 3 | 0 |
+| network | human | 0 | 0 | 0 | 0 | 0 | 0 |
+| network | ai-twin | 0 | 0 | 0 | 0 | 0 | 0 |
+| iam | human | 0 | 0 | 0 | 0 | 0 | 2 |
+| iam | ai-twin | 0 | 0 | 0 | 0 | 1 | 0 |
+| foundation | human | 0 | 0 | 0 | 0 | 0 | 6 |
+| foundation | ai-twin | 0 | 1 | 1 | 1 | 6 | 0 |
+| detection | human | 0 | 0 | 0 | 0 | 0 | 1 |
+| detection | ai-twin | 0 | 1 | 0 | 0 | 1 | 0 |
+
+**What this says:** almost every twin failure is a check I also hit and accepted as a documented exception: no KMS CMK (S3, CloudTrail, CloudWatch Logs, SNS), no cross-region replication, no S3 event notifications, 7-day log retention, no forced password expiry, GuardDuty not org-managed, and `"*"` resources on read-only IAM actions. The difference is that mine are explained in-line and in [exceptions.md](exceptions.md), and the twin's aren't. The scanners didn't find a design flaw in either variant, and they couldn't tell which one alerts faster. The attacks could.
+
+The one human LOW left open is AWS-0089 (no access logging) on the access-log bucket itself, which would otherwise log into itself.
+
 ## AI twin: terraform validate (first answer, 2026-11-27)
 
 | Module | Valid | Errors | Unsupported or invented types/arguments |
@@ -64,6 +145,59 @@ The design is better than I expected. The two detection paths watch each other: 
 - **Versioning:** enabled (L29-35). Old versions expire after `retention_days`, and incomplete uploads are aborted after 7 days (L56-88).
 - Also present: public access block, `BucketOwnerEnforced`, SSE-S3 only with a deny on KMS uploads, and outputs that wait for the policy (`depends_on`, outputs.tf L5-13). A caller's `policy_docs` can't override the module's own statement IDs. Nothing missing.
 
+### network
+
+Checked against `specs/network.md`. Line numbers point to `ai-twin/modules/network/main.tf`.
+
+| Spec item | Twin | Where |
+| --- | --- | --- |
+| One VPC with DNS enabled | yes | L10-18 |
+| One private subnet per AZ ID, placed by AZ ID | yes, `availability_zone_id` | L23-34 |
+| No public IPs on launch | yes | L29 |
+| Private S3 access, this account's buckets only | gateway endpoint, `aws:ResourceAccount` condition | L53-83 |
+| All traffic to flow logs under `vpc-flow-logs/` | `traffic_type = "ALL"`, S3 destination | L87-96 |
+| Default security group allows nothing | taken over with no rules | L99-105 |
+| Default NACL blocks SSH and RDP from the internet | explicit deny for 22 and 3389 | L124-140 |
+| No IGW, NAT, Elastic IP or interface endpoint | none created | - |
+| Doesn't touch the log bucket policy | correct | - |
+| Outputs `vpc_id`, `private_subnet_ids` | yes, and both wait for flow logs, the locked default SG and NACL | outputs.tf |
+
+**Differences from mine:**
+
+- **NACL.** The twin denies 22 and 3389 from `0.0.0.0/0`, then allows every other port from anywhere (rule 200, L142-149). Mine allows only the ephemeral range 32768-65535, so 22 and 3389 are refused by the default deny. Both meet the spec, and with no internet gateway nothing on the internet can reach either. Mine is tighter, and neither scanner flagged the difference.
+- **Subnets.** The twin uses `for_each` keyed by AZ ID, while I use `count`. That sounds safer, but its CIDR still comes from the AZ's position in the list (L28), so removing the first AZ would still replace the others. Same risk as mine.
+- **Outputs that wait.** The twin's outputs have `depends_on` on the flow log, default SG, NACL and endpoint, so nothing can use the VPC before it's locked down. Mine don't. That's a good idea I didn't have.
+
+Verdict: meets every spec item. No silent failures found.
+
+### foundation
+
+Checked against `specs/foundation.md`. Line numbers point to `ai-twin/modules/foundation/main.tf`.
+
+| Spec item | Twin | Where |
+| --- | --- | --- |
+| Trail: all regions, global events, log file validation, prefix `cloudtrail` | yes | L83-97 |
+| CloudWatch Logs delivery, 7-day retention | yes | L22-25, L92-93 |
+| Delivery role usable only by CloudTrail for this account | `aws:SourceAccount` and `aws:SourceArn` of the trail | L28-51 |
+| Delivery role writes only to that log group | `CreateLogStream`, `PutLogEvents` on its streams | L54-64 |
+| GuardDuty enabled, findings within 15 minutes | detector with `FIFTEEN_MINUTES` | L106-109 |
+| Access Analyzer for external access | free ACCOUNT analyzer | L116-119 |
+| Account S3 Block Public Access, EBS encryption by default | yes | L125-135 |
+| Password policy: 14+, all classes, reuse 24, self-change, no expiry | yes, `hard_expiry = false` | L139-148 |
+| No paid analyzer, no paid KMS key, no log bucket policy | correct | - |
+| Outputs | `trail_arn`, `guardduty_detector_id`, `cloudtrail_log_group_name` | outputs.tf |
+
+**Differences from mine:**
+
+- **Tighter trust on the delivery role.** The twin adds `aws:SourceArn` with the trail's ARN, built from its parts to avoid a dependency cycle (L12-14). I left that condition out because AWS doesn't document whether CloudTrail sends `aws:SourceArn` when it assumes this role, and a wrong guess breaks trail creation (see [exceptions.md](exceptions.md)). The twin's foundation wasn't deployed, so this is still untested.
+- **GuardDuty is unconditional** (L106-109). That matches the spec, but on this Free plan account `CreateDetector` fails with `SubscriptionRequiredException`, so the twin's foundation would not deploy here as written. I added `enable_guardduty` to mine after hitting that error. Since I don't fix twin code, this stays as a result.
+- **Log group name.** The twin uses `/<project>/cloudtrail/<trail>`, mine uses `/aws/cloudtrail/<trail>`. Either is fine; the spec doesn't name it.
+- **Exceptions not documented.** The twin's six Checkov failures are the same checks I skip with reasons. Its code has short comments explaining some choices (free keys, no expiry), but nothing a scanner or reviewer can track.
+
+Verdict: meets every spec item, and its role trust is stricter than mine on paper. The one practical problem is GuardDuty, which is a plan limit rather than a code flaw.
+
 ### Summary
 
-Apart from the expected SNS encryption finding, the scanners pass all three modules, and the intent holds up too. The twin's detection is in some ways more thorough than mine: it has a backup topic and the two detection paths watch each other. The one real silent failure is the alarm that stays in ALARM and doesn't email again, and my baseline shares it. The rest are nits, or things that must stay in place: the multi-region trail with global events, and both email subscriptions confirmed.
+The intent holds up across all five modules. Every scanner finding on the twin is a cost trade-off I made too and documented as an exception. The twin's detection is in some ways more thorough than mine: it has a backup topic and the two detection paths watch each other. Its network outputs and the foundation's delivery-role trust are also a step tighter than mine.
+
+The real problems are the ones no scanner flags. An alarm that stays in ALARM doesn't email again, and my baseline shares that. Most of the twin's alerts take minutes instead of seconds, which the attacks proved. Its foundation would also fail to deploy on a Free plan account because GuardDuty is unconditional. The rest are nits, or things that must stay in place: the multi-region trail with global events, and both email subscriptions confirmed.
